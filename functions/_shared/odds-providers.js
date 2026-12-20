@@ -459,13 +459,7 @@ export function normalizeSharp(rows) {
       !g.sharp_event_ids.includes(String(row.event_id))
     )
       g.sharp_event_ids.push(String(row.event_id));
-    if (!g.kickoff)
-      g.kickoff =
-        row.event_start_time ??
-        row.start_time ??
-        row.commence_time ??
-        row.kickoff ??
-        null;
+    if (!g.kickoff) g.kickoff = sharpRowKickoff(row);
     const b = g.books[book] || (g.books[book] = { _spread: [], _total: [], _moneyline: [] });
     if (isMoneyline) {
       if (row.is_alternate_line === true) continue;
@@ -643,10 +637,43 @@ async function fetchSharpEventRows(env, ids) {
   return rows;
 }
 
+// SharpAPI dropped event_start_time from its odds rows in December 2026. With
+// no start time every row fell outside the pick week and the board lost all
+// of its lines. The event IDs still carry the game's US date
+// (nfl_bengals_panthers_2026-12-20_b2), which is enough to place a row in a
+// week; the ESPN schedule gives the exact kickoff of that matchup on that date.
+const validTime = (t) => t != null && t !== "" && Number.isFinite(Date.parse(t));
+export function sharpRowKickoff(row, schedule = null) {
+  for (const t of [row?.event_start_time, row?.start_time, row?.commence_time, row?.kickoff])
+    if (validTime(t)) return t;
+  const m = /_(\d{4}-\d{2}-\d{2})(?:_|$)/.exec(String(row?.event_id ?? ""));
+  if (!m) return null;
+  // A US game date runs from about 17:00 UTC to 04:00 UTC the next morning.
+  const estimate = Date.parse(`${m[1]}T17:00:00Z`);
+  if (!Number.isFinite(estimate)) return null;
+  const home = canonicalNflTeam(row.home_team ?? row.home?.name ?? row.home);
+  const away = canonicalNflTeam(row.away_team ?? row.away?.name ?? row.away);
+  const known = home && away ? schedule?.get(`${away}@${home}`) : null;
+  const offset = Date.parse(known) - estimate;
+  if (offset >= -6 * 3600000 && offset <= 13 * 3600000) return known;
+  return new Date(estimate).toISOString();
+}
+// Fill in each row's start time in place, so the week filters and the
+// started-game checks below keep working on rows that arrive without one.
+export function withSharpKickoffs(rows, events) {
+  const schedule = scheduleKickoffs(events);
+  for (const r of rows || []) {
+    if (validTime(r?.event_start_time)) continue;
+    const kickoff = sharpRowKickoff(r, schedule);
+    if (kickoff) r.event_start_time = kickoff;
+  }
+  return rows;
+}
+
 // Bookmaker event times can differ by a few minutes. Match the current week's
 // persisted ESPN schedule so the board countdown agrees with the pick guard.
-export function alignSharpKickoffs(games, events) {
-  const schedule = new Map(
+function scheduleKickoffs(events) {
+  return new Map(
     (events || []).flatMap((ev) => {
       const cs = ev.competitions?.[0]?.competitors || [];
       const home = canonicalNflTeam(
@@ -660,6 +687,10 @@ export function alignSharpKickoffs(games, events) {
         : [];
     }),
   );
+}
+
+export function alignSharpKickoffs(games, events) {
+  const schedule = scheduleKickoffs(events);
   return games.map((g) => {
     const kickoff = schedule.get(`${g.away}@${g.home}`);
     return kickoff &&
@@ -757,15 +788,19 @@ async function fetchSharpApi(env) {
   // board without FanDuel and seven games without an event ID for their prop
   // menus. Main lines for the whole week fit in about two pages.
   const MAIN = { is_main_line: "true" };
-  const catalog = await sharedFeed(env,`sharp-catalog-v3:${curPeriod.season}:${curPeriod.week}`,10*60*1000,async()=>{
-    const rows = await fetchSharpRaw(env, 8, MAIN);
+  let seedEvents = null;
+  try {
+    seedEvents = await loadScoreboardSeed(env, curPeriod.season, curPeriod.week, seasonTypeFor(env));
+  } catch { /* Event-ID dates still place rows in the week. */ }
+  const catalog = await sharedFeed(env,`sharp-catalog-v4:${curPeriod.season}:${curPeriod.week}`,10*60*1000,async()=>{
+    const rows = withSharpKickoffs(await fetchSharpRaw(env, 8, MAIN), seedEvents);
     const current = rows.filter(r=>Date.parse(r.event_start_time)>=Date.parse(window.from) && Date.parse(r.event_start_time)<Date.parse(window.to));
     return { rows:current,ids:[...new Set(current.map(r=>r.event_id).filter(Boolean))],fetched_at:new Date().toISOString(),
       stats:{ ...(rows.stats||{}), rows: rows.length, week_rows: current.length } };
   });
   const eligibleIds = [...new Set(catalog.rows.filter(r => Date.parse(r.event_start_time) > Date.now()).map(r => r.event_id).filter(Boolean))];
   const raw = Date.now()-Date.parse(catalog.fetched_at)<10000 ? catalog.rows
-    : eligibleIds.length ? await fetchSharpRaw(env,8,{...MAIN,event_id:eligibleIds.join(',')}) : [];
+    : eligibleIds.length ? withSharpKickoffs(await fetchSharpRaw(env,8,{...MAIN,event_id:eligibleIds.join(',')}), seedEvents) : [];
   const sharpStats = { catalog: catalog.stats || null, catalog_events: catalog.ids?.length ?? null,
     pull: raw.stats ? { ...raw.stats, rows: raw.length, events: eligibleIds.length } : "catalog" };
   let normalizedRows = raw;
@@ -777,7 +812,7 @@ async function fetchSharpApi(env) {
   const incomplete = all.filter(g => Date.parse(g.kickoff) > Date.now() && ["fanduel","draftkings"].some(b => !g.books?.[b]?.spread || !g.books?.[b]?.total))
     .flatMap(g => g.sharp_event_ids || []).filter(id => /^[A-Za-z0-9_-]+$/.test(id)).slice(0, 2);
   if (incomplete.length) {
-    const extra = await fetchSharpEventRows(env, incomplete);
+    const extra = withSharpKickoffs(await fetchSharpEventRows(env, incomplete), seedEvents);
     sharpStats.recovery = { events: incomplete.length, rows: extra.length };
     if (extra.length) { normalizedRows = [...raw, ...extra]; all = normalizeSharp(normalizedRows); }
   }
@@ -795,12 +830,7 @@ async function fetchSharpApi(env) {
   let games = scoped;
   try {
     const cur = currentSeasonWeek(env);
-    let events = await loadScoreboardSeed(
-      env,
-      cur.season,
-      cur.week,
-      seasonTypeFor(env),
-    );
+    let events = seedEvents;
     games = retainSchedule({games}, events).games;
     const missing = games.some((g) =>
       ["spread", "total", "moneyline"].some((m) => !g.books?.draftkings?.[m]),
