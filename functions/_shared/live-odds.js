@@ -191,7 +191,7 @@ export async function liveGameOdds(env, season, week, gameKeys) {
   if (!gameKeys.length || !env?.SHARPAPI_KEY) return null;
   const key = `sharp-live-v1:${season}:${week}`;
   return sharedFeed(env, key, TTL_MS, async () => {
-    const catalog = await readSharedFeed(env, `sharp-catalog-v3:${season}:${week}`, 7 * 86400 * 1000).catch(() => null);
+    const catalog = await readSharedFeed(env, `sharp-catalog-v4:${season}:${week}`, 7 * 86400 * 1000).catch(() => null);
     const wanted = new Set(gameKeys);
     const ids = [...new Set((catalog?.rows || [])
       .filter((r) => wanted.has(`${canonicalNflTeam(r.away_team)}@${canonicalNflTeam(r.home_team)}`))

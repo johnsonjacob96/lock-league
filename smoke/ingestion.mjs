@@ -434,6 +434,41 @@ test('board pulls main lines only, and recovers a mislabeled market from that on
   assert.equal(board.games[0].books.fanduel.total.point,47.5);
   assert.deepEqual(board.sharp.recovery,{events:1,rows:2},'only the full-game rows of that event are kept');
 });
+test('board keeps its lines when SharpAPI rows arrive without a start time',async t=>{
+  // December 2026: SharpAPI dropped event_start_time from odds rows, so every
+  // row fell outside the pick week and the whole board went blank.
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-09-09T12:00:00Z')});
+  const {fetchSharpApi}=await import('../functions/_shared/odds-providers.js');
+  const strip=r=>{const {event_start_time,...rest}=r;return {...rest,event_id:'nfl_patriots_seahawks_2026-09-09_b2'};};
+  const main=[...recoveryPair('fanduel','total',47.5,false),...recoveryPair('fanduel','spread',3,false),
+    ...recoveryPair('draftkings','spread',3,false),...recoveryPair('draftkings','total',47.5,false)].map(strip);
+  // A later week's game in the same pull must stay off this week's board.
+  const later=recoveryPair('fanduel','spread',6,false).map(r=>({...strip(r),home_team:'Denver Broncos',event_id:'nfl_patriots_broncos_2026-09-20_b2'}));
+  t.mock.method(globalThis,'fetch',async input=>{
+    const u=new URL(input);
+    if(u.hostname==='api.sharpapi.io'&&u.pathname==='/api/v1/odds')return json({data:[...main,...later],pagination:{has_more:false}});
+    return new Response('',{status:404});
+  });
+  const board=await fetchSharpApi({SHARPAPI_KEY:'test'});
+  assert.equal(board.sharp.catalog.week_rows,main.length);
+  const g=board.games.find(x=>x.home==='Seattle Seahawks');
+  assert.equal(g.books.fanduel.spread.line,-3);
+  assert.equal(g.books.draftkings.total.point,47.5);
+  assert.ok(Number.isFinite(Date.parse(g.kickoff)));
+  assert.ok(!board.games.some(x=>x.home==='Denver Broncos'));
+});
+test('a row without a start time takes the scheduled kickoff of its matchup on its event date',async()=>{
+  const {sharpRowKickoff,withSharpKickoffs}=await import('../functions/_shared/odds-providers.js');
+  const row={home_team:'Seattle Seahawks',away_team:'New England Patriots',event_id:'nfl_patriots_seahawks_2026-09-09_b2'};
+  assert.equal(sharpRowKickoff(row),'2026-09-09T17:00:00.000Z','estimate from the event date');
+  assert.equal(sharpRowKickoff(row,new Map([['New England Patriots@Seattle Seahawks','2026-09-10T00:20:00Z']])),'2026-09-10T00:20:00Z','night game on that date');
+  assert.equal(sharpRowKickoff(row,new Map([['New England Patriots@Seattle Seahawks','2026-09-17T00:20:00Z']])),'2026-09-09T17:00:00.000Z','a meeting in another week is not borrowed');
+  assert.equal(sharpRowKickoff({...row,event_start_time:'2026-09-10T00:15Z'}),'2026-09-10T00:15Z','an explicit time wins');
+  assert.equal(sharpRowKickoff({...row,event_id:'opaque'}),null);
+  const rows=[{...row}];
+  withSharpKickoffs(rows,[event()]);
+  assert.equal(rows[0].event_start_time,'2026-09-10T00:20:00Z');
+});
 test('mislabeled FD spread recovers from nearby main DK spread with its own prices',()=>{
   const g=normalizeSharp([...recoveryPair('fanduel','spread',3.5),...recoveryPair('draftkings','spread',3,false)])[0];
   assert.deepEqual(g.books.fanduel.spread,{fav:'Seattle Seahawks',line:-3.5,favPrice:-102,dogPrice:-120,updated:'2026-09-09T19:36Z'});
